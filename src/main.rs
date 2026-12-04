@@ -1,5 +1,7 @@
+mod camera;
 mod cli;
 mod config;
+mod flashlight;
 
 use anyhow::Result;
 use clap::Parser;
