@@ -199,6 +199,7 @@ impl Camera {
     }
 
     /// Maps a physical window coordinate to image pixel coordinates.
+    #[cfg(test)]
     pub fn screen_to_image(
         &self,
         screen_px: [f32; 2],
