@@ -1,0 +1,68 @@
+use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+
+/// Capture backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BackendChoice {
+    /// Automatically choose XDG Desktop Portal (recommended for GNOME), falling back to grim if portal is unavailable.
+    Auto,
+    /// Use org.freedesktop.portal.Screenshot via D-Bus.
+    Portal,
+    /// Use org.gnome.Shell.Screenshot via D-Bus.
+    GnomeShell,
+    /// Use the `grim` CLI tool (wlroots compositors).
+    Grim,
+}
+
+/// Command-line options for goomer.
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "goomer",
+    version,
+    about = "Wayland + GNOME screen zoomer inspired by tsoding/boomer"
+)]
+pub struct Cli {
+    /// Path to configuration file (defaults to ~/.config/goomer/config).
+    #[arg(short = 'c', long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Generate a default configuration file and exit.
+    #[arg(long = "new-config")]
+    pub new_config: bool,
+
+    /// Request GNOME's interactive screenshot picker via XDG portal.
+    #[arg(short = 'i', long = "interactive")]
+    pub interactive: bool,
+
+    /// Screen capture backend.
+    #[arg(long = "backend", value_enum, default_value_t = BackendChoice::Auto)]
+    pub backend: BackendChoice,
+
+    /// Load an image file directly instead of capturing the screen.
+    #[arg(long = "image", value_name = "PATH")]
+    pub image: Option<PathBuf>,
+
+    /// Path to a custom GLSL fragment shader.
+    #[arg(long = "shader", value_name = "PATH")]
+    pub shader: Option<PathBuf>,
+
+    /// Delay before capturing the screen, in milliseconds.
+    #[arg(long = "delay", value_name = "MS", default_value_t = 0)]
+    pub delay: u64,
+
+    /// Prefer fullscreening on a specific Wayland output name (e.g. DP-1, eDP-1).
+    #[arg(long = "output", value_name = "NAME")]
+    pub output: Option<String>,
+
+    /// Open as a regular window instead of fullscreen.
+    #[arg(long = "windowed")]
+    pub windowed: bool,
+
+    /// Do not delete temporary screenshot files created by the portal/GNOME backend.
+    #[arg(long = "keep-screenshot")]
+    pub keep_screenshot: bool,
+
+    /// Print verbose diagnostic logs to stderr.
+    #[arg(short = 'v', long = "verbose")]
+    pub verbose: bool,
+}

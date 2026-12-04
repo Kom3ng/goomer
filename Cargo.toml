@@ -1,0 +1,26 @@
+[package]
+name = "goomer"
+version = "0.1.0"
+edition = "2024"
+description = "A smooth Wayland + GNOME screen zoomer in Rust inspired by tsoding/boomer"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+dirs = "6.0"
+gl = "0.14"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "pnm"] }
+khronos-egl = { version = "6.0", features = ["static"] }
+rustix = { version = "1.1", features = ["event"] }
+thiserror = "2.0"
+url = "2.5"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.31", features = ["client", "staging"] }
+wayland-sys = { version = "0.31", features = ["client", "egl"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+zvariant = "5.15"
+
+[dev-dependencies]
+tempfile = "3"
