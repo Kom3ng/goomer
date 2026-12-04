@@ -12,6 +12,9 @@
 - **boomer 风格物理手感和快捷键**：以鼠标光标为中心的指数缩放、惯性拖拽、水平镜像、手电筒渐显/半径调节。
 - **动态过滤切换**：放大倍数 ≥ 2× 时自动切换为邻近像素过滤（`GL_NEAREST`）方便查看像素细节，也可按 `n` 键手动切换自动/邻近/线性过滤。
 - **自定义片段着色器与热重载**：支持 `--shader` 传入自定义 GLSL 着色器，并可通过 `Ctrl + R` 实时热重载。
+- **单实例 Toggle 切换**：默认启用单实例互斥（通过 `$XDG_RUNTIME_DIR/goomer.sock`），再次按下绑定的全局快捷键会直接关闭正在运行的 `goomer`，避免误触打开多层窗口；也可通过 `--allow-multiple` 允许多开。
+- **可配置截图闪烁与窗口动画**：支持通过配置文件或命令行开关控制是否播放截图白屏闪烁与窗口弹出/全屏/关闭动画（配合扩展 v2）。
+- **低延迟并行初始化**：Wayland 全局对象发现、EGL 上下文与着色器编译与后台截屏并行执行。
 
 ## 构建与安装
 
@@ -48,12 +51,12 @@ cargo install --path .
 | **方向键 (`↑` `↓` `←` `→`)** | 键盘微调平移 |
 | **鼠标中键 / `0`** | 重置缩放、位置、镜像与手电筒默认半径 |
 | **`f`** | 开关手电筒（聚光灯）模式 |
-| **`Ctrl + 滚轮`** | 平滑调整手电筒聚光灯半径 |
+| **`Ctrl + 滚轮` / `Ctrl + +/-`** | 平滑调整手电筒聚光灯半径 |
 | **`m`** | 水平镜像翻转画面 |
 | **`n`** | 循环切换纹理过滤模式（自动 → 邻近像素 → 线性平滑） |
 | **`r`** | 重新加载配置文件 |
 | **`Ctrl + r`** | 热重载自定义片段着色器 |
-| **`q` / `Esc`** | 退出程序 |
+| **`q` / `Esc` / 再次按下启动快捷键** | 退出程序 |
 
 ## 命令行参数
 
@@ -70,6 +73,9 @@ goomer [OPTIONS]
 - `--delay <MS>`：截图前延迟毫秒数（例如打开菜单后再截取）
 - `--output <NAME>`：全屏时优先使用指定的 Wayland 显示器名称（如 `DP-1`、`eDP-1`）
 - `--windowed`：以普通窗口模式打开而非全屏
+- `--flash` / `--no-flash`：开启或关闭截图时的白屏闪烁效果（覆盖配置文件中的 `capture_flash`）
+- `--window-animation` / `--no-window-animation`：开启或关闭窗口打开/全屏/关闭时的 GNOME 过渡动画（覆盖配置文件中的 `window_animation`）
+- `--allow-multiple`：允许同时启动多个 `goomer` 实例（默认再次运行会关闭已打开的实例）
 - `--keep-screenshot`：保留 Portal/GNOME 返回的临时截图文件
 - `-v, --verbose`：输出详细调试日志到 stderr
 
@@ -93,22 +99,25 @@ flashlight_radius = 200.0
 flashlight_shadow = 0.8
 flashlight_softness = 0.15
 pixelated_zoom = true
+capture_flash = false
+window_animation = false
 ```
 
 ## 消除截图闪屏与全屏动画（GNOME 配套扩展）
 
 GNOME Wayland 默认在 XDG Portal 截屏时会强制闪烁白屏，并在新全屏窗口打开/关闭时播放桌面过渡动画。仓库内置了一个极简配套 GNOME Shell 扩展（[gnome-extension/goomer@goomer](gnome-extension/goomer@goomer)），用于：
 
-1. **零闪屏静默截屏**：通过 `Shell.Screenshot` 直接抓屏而不触发闪屏与快门音；
-2. **零动画瞬间全屏**：仅对 `goomer` 窗口跳过入场、尺寸变化与关闭动画，不影响其他应用。
+1. **可控的截图闪屏**：默认通过 `Shell.Screenshot` 静默抓屏（可通过 `capture_flash = true` 或 `--flash` 按需开启闪烁，且不阻塞窗口显示）；
+2. **可控的窗口动画**：仅针对 `goomer` 窗口按配置跳过或保留入场、全屏切换与关闭动画（可通过 `window_animation = true` 或 `--window-animation` 按需开启），不影响其他应用；
+3. **多显示器优化**：在多屏环境下仅截取当前所在显示器，缩短抓屏与编码耗时。
 
-### 安装与启用
+### 安装与升级
 
 ```bash
 ./scripts/install-gnome-extension.sh
 ```
 
-> **提示**：Wayland 下的 GNOME Shell 无法热加载新安装目录中的扩展。如果脚本提示尚未扫描到扩展，请**注销当前桌面会话并重新登录一次**，然后执行：
+> **提示**：Wayland 下的 GNOME Shell 无法热加载新安装或升级后的扩展 JS 模块。初次安装或从旧版本升级到 v2 后，请**注销当前桌面会话并重新登录一次**，然后确认已启用：
 > ```bash
 > gnome-extensions enable goomer@goomer
 > ```

@@ -8,14 +8,16 @@ mod renderer;
 mod shaders;
 mod wayland;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use capture::{CaptureError, CaptureOptions, capture_screen};
 use clap::Parser;
 use cli::Cli;
 use config::Config;
 use instance::{AcquireResult, SingleInstance};
 use std::process::ExitCode;
-use wayland::WaylandOptions;
+use std::thread;
+use std::time::{Duration, Instant};
+use wayland::{WaylandOptions, WaylandSession};
 
 fn run_app(cli: Cli) -> Result<ExitCode> {
     if cli.new_config {
@@ -24,6 +26,8 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         println!("Generated default config at {}", path.display());
         return Ok(ExitCode::SUCCESS);
     }
+
+    let t_start = Instant::now();
 
     let instance = if cli.allow_multiple {
         None
@@ -44,6 +48,16 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         eprintln!("Loaded config from {}", cfg_path.display());
     }
 
+    if cli.delay > 0 {
+        if cli.verbose {
+            eprintln!("Waiting {} ms before capture...", cli.delay);
+        }
+        thread::sleep(Duration::from_millis(cli.delay));
+        if instance.as_ref().is_some_and(|i| i.poll_quit_requested()) {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
     let capture_flash = cli.effective_capture_flash(&cfg);
     let window_animation = cli.effective_window_animation(&cfg);
 
@@ -52,13 +66,37 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         interactive: cli.interactive,
         capture_flash,
         window_animation,
-        delay_ms: cli.delay,
+        delay_ms: 0,
         image_path: cli.image,
         keep_screenshot: cli.keep_screenshot,
         verbose: cli.verbose,
     };
 
-    let image = match capture_screen(&capture_opts) {
+    let wayland_opts = WaylandOptions {
+        config: cfg,
+        config_path: cfg_path,
+        custom_shader: cli.shader,
+        output_name: cli.output,
+        windowed: cli.windowed,
+        verbose: cli.verbose,
+    };
+
+    // Overlap Wayland/EGL/shader initialization with D-Bus screenshot capture and PNG decoding.
+    let capture_handle = thread::spawn(move || {
+        let t0 = Instant::now();
+        let res = capture_screen(&capture_opts);
+        (res, t0.elapsed())
+    });
+
+    let t_pre = Instant::now();
+    let session_res = WaylandSession::preinit(wayland_opts);
+    let preinit_elapsed = t_pre.elapsed();
+
+    let (capture_res, capture_elapsed) = capture_handle
+        .join()
+        .map_err(|_| anyhow!("screenshot capture thread panicked"))?;
+
+    let image = match capture_res {
         Ok(img) => img,
         Err(CaptureError::Cancelled) => {
             if cli.verbose {
@@ -69,6 +107,8 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         Err(err) => return Err(err.into()),
     };
 
+    let session = session_res?;
+
     if instance.as_ref().is_some_and(|i| i.poll_quit_requested()) {
         if cli.verbose {
             eprintln!("Toggle-quit requested during capture; exiting.");
@@ -77,21 +117,17 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
     }
 
     if cli.verbose {
-        eprintln!("Captured image: {}x{}", image.width, image.height);
+        eprintln!(
+            "Captured image: {}x{} ([timing] preinit={:.1}ms, capture={:.1}ms, total_ready={:.1}ms)",
+            image.width,
+            image.height,
+            preinit_elapsed.as_secs_f64() * 1000.0,
+            capture_elapsed.as_secs_f64() * 1000.0,
+            t_start.elapsed().as_secs_f64() * 1000.0,
+        );
     }
 
-    wayland::run(
-        image,
-        WaylandOptions {
-            config: cfg,
-            config_path: cfg_path,
-            custom_shader: cli.shader,
-            output_name: cli.output,
-            windowed: cli.windowed,
-            verbose: cli.verbose,
-        },
-        instance,
-    )?;
+    session.run(image, instance)?;
 
     Ok(ExitCode::SUCCESS)
 }

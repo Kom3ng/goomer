@@ -3,7 +3,7 @@ use crate::capture::CapturedImage;
 use crate::config::Config;
 use crate::flashlight::Flashlight;
 use crate::instance::SingleInstance;
-use crate::renderer::Renderer;
+use crate::renderer::{EglPreInit, Renderer};
 use anyhow::{Context, Result, anyhow};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::ffi::c_void;
@@ -745,99 +745,143 @@ impl Dispatch<wl_callback::WlCallback, ()> for AppState {
     }
 }
 
-/// Runs the native Wayland window, EGL/OpenGL renderer, and input/animation loop.
-pub fn run(image: CapturedImage, opts: WaylandOptions, instance: Option<SingleInstance>) -> Result<()> {
-    let conn = Connection::connect_to_env()
-        .context("failed to connect to Wayland display (is WAYLAND_DISPLAY set?)")?;
-    let mut event_queue = conn.new_event_queue::<AppState>();
-    let qh = event_queue.handle();
+/// Pre-initialized Wayland connection, globals, and EGL context ready for immediate presentation.
+pub struct WaylandSession {
+    conn: Connection,
+    event_queue: wayland_client::EventQueue<AppState>,
+    state: AppState,
+    opts: WaylandOptions,
+    egl_preinit: EglPreInit,
+}
 
-    let mut state = AppState::new(opts.clone(), [image.width as f32, image.height as f32]);
-    let display = conn.display();
-    display.get_registry(&qh, ());
+impl WaylandSession {
+    /// Connects to Wayland, discovers globals/outputs, and pre-initializes EGL + shaders
+    /// without creating or mapping any window surface yet.
+    pub fn preinit(opts: WaylandOptions) -> Result<Self> {
+        let conn = Connection::connect_to_env()
+            .context("failed to connect to Wayland display (is WAYLAND_DISPLAY set?)")?;
+        let mut event_queue = conn.new_event_queue::<AppState>();
+        let qh = event_queue.handle();
 
-    // Two roundtrips: first discovers globals, second receives output names/scales & seat caps.
-    event_queue
-        .roundtrip(&mut state)
-        .context("initial Wayland registry roundtrip failed")?;
-    event_queue
-        .roundtrip(&mut state)
-        .context("secondary Wayland globals roundtrip failed")?;
+        let mut state = AppState::new(opts.clone(), [1.0, 1.0]);
+        let display = conn.display();
+        display.get_registry(&qh, ());
 
-    let compositor = state
-        .compositor
-        .clone()
-        .ok_or_else(|| anyhow!("Wayland compositor does not advertise wl_compositor"))?;
-    let wm_base = state
-        .xdg_wm_base
-        .clone()
-        .ok_or_else(|| anyhow!("Wayland compositor does not advertise xdg_wm_base"))?;
-
-    let surface = compositor.create_surface(&qh, ());
-    if let Some(vp) = state.viewporter.as_ref() {
-        state.viewport = Some(vp.get_viewport(&surface, &qh, ()));
-    }
-    if let Some(fs_mgr) = state.fractional_scale_manager.as_ref() {
-        state.fractional_scale = Some(fs_mgr.get_fractional_scale(&surface, &qh, ()));
-    }
-
-    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-    let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
-    xdg_toplevel.set_title("goomer".to_string());
-    xdg_toplevel.set_app_id("goomer".to_string());
-
-    if !opts.windowed {
-        let target_output = opts.output_name.as_deref().and_then(|wanted| {
-            state
-                .outputs
-                .iter()
-                .find(|o| o.name.as_deref() == Some(wanted))
-                .map(|o| &o.wl_output)
-        });
-        if let Some(wanted) = opts.output_name.as_deref()
-            && target_output.is_none()
-            && opts.verbose
-        {
-            eprintln!("Requested output `{wanted}` not found; using compositor default output");
-        }
-        xdg_toplevel.set_fullscreen(target_output);
-    }
-
-    state.surface = Some(surface.clone());
-    state.xdg_surface = Some(xdg_surface);
-    state.xdg_toplevel = Some(xdg_toplevel);
-
-    surface.commit();
-    while !state.configured && !state.should_quit {
+        // Two roundtrips: first discovers globals, second receives output names/scales & seat caps.
         event_queue
-            .blocking_dispatch(&mut state)
-            .context("Wayland configure dispatch failed")?;
+            .roundtrip(&mut state)
+            .context("initial Wayland registry roundtrip failed")?;
+        event_queue
+            .roundtrip(&mut state)
+            .context("secondary Wayland globals roundtrip failed")?;
+
+        if state.compositor.is_none() {
+            return Err(anyhow!("Wayland compositor does not advertise wl_compositor"));
+        }
+        if state.xdg_wm_base.is_none() {
+            return Err(anyhow!("Wayland compositor does not advertise xdg_wm_base"));
+        }
+
+        let wl_display_ptr = conn.backend().display_ptr() as *mut c_void;
+        let egl_preinit = EglPreInit::new(wl_display_ptr, opts.custom_shader.as_deref())?;
+
+        Ok(Self {
+            conn,
+            event_queue,
+            state,
+            opts,
+            egl_preinit,
+        })
     }
-    if state.should_quit {
-        return Ok(());
-    }
 
-    state.sync_surface_scaling();
-    let (init_w, init_h) = state.physical_size();
-    let wl_display_ptr = conn.backend().display_ptr() as *mut c_void;
-    let wl_surface_ptr = surface.id().as_ptr();
+    /// Creates the fullscreen/windowed Wayland surface, uploads the captured image, and runs the event loop.
+    pub fn run(self, image: CapturedImage, instance: Option<SingleInstance>) -> Result<()> {
+        let Self {
+            conn,
+            mut event_queue,
+            mut state,
+            opts,
+            egl_preinit,
+        } = self;
 
-    let mut renderer = Renderer::new(
-        wl_display_ptr,
-        wl_surface_ptr,
-        init_w,
-        init_h,
-        &image,
-        opts.custom_shader.as_deref(),
-    )?;
+        let qh = event_queue.handle();
+        state.img_size = [image.width as f32, image.height as f32];
 
-    // Center the cursor reference before pointer motion arrives.
-    state.mouse_logical = [
-        state.logical_width as f64 * 0.5,
-        state.logical_height as f64 * 0.5,
-    ];
-    state.pending_resize = false;
-    state.needs_redraw = true;
+        let compositor = state
+            .compositor
+            .clone()
+            .ok_or_else(|| anyhow!("Wayland compositor does not advertise wl_compositor"))?;
+        let wm_base = state
+            .xdg_wm_base
+            .clone()
+            .ok_or_else(|| anyhow!("Wayland compositor does not advertise xdg_wm_base"))?;
+
+        let surface = compositor.create_surface(&qh, ());
+        if let Some(vp) = state.viewporter.as_ref() {
+            state.viewport = Some(vp.get_viewport(&surface, &qh, ()));
+        }
+        if let Some(fs_mgr) = state.fractional_scale_manager.as_ref() {
+            state.fractional_scale = Some(fs_mgr.get_fractional_scale(&surface, &qh, ()));
+        }
+
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+        xdg_toplevel.set_title("goomer".to_string());
+        xdg_toplevel.set_app_id("goomer".to_string());
+
+        if !opts.windowed {
+            let target_output = opts.output_name.as_deref().and_then(|wanted| {
+                state
+                    .outputs
+                    .iter()
+                    .find(|o| o.name.as_deref() == Some(wanted))
+                    .map(|o| &o.wl_output)
+            });
+            if let Some(wanted) = opts.output_name.as_deref()
+                && target_output.is_none()
+                && opts.verbose
+            {
+                eprintln!(
+                    "Requested output `{wanted}` not found; using compositor default output"
+                );
+            }
+            xdg_toplevel.set_fullscreen(target_output);
+        }
+
+        state.surface = Some(surface.clone());
+        state.xdg_surface = Some(xdg_surface);
+        state.xdg_toplevel = Some(xdg_toplevel);
+
+        surface.commit();
+        while !state.configured && !state.should_quit {
+            event_queue
+                .blocking_dispatch(&mut state)
+                .context("Wayland configure dispatch failed")?;
+        }
+        if state.should_quit {
+            return Ok(());
+        }
+
+        state.sync_surface_scaling();
+        let (init_w, init_h) = state.physical_size();
+        let wl_surface_ptr = surface.id().as_ptr();
+
+        let mut renderer = Renderer::from_preinit(
+            egl_preinit,
+            wl_surface_ptr,
+            init_w,
+            init_h,
+            &image,
+            opts.custom_shader.as_deref(),
+        )?;
+
+        // Center the cursor reference before pointer motion arrives.
+        state.mouse_logical = [
+            state.logical_width as f64 * 0.5,
+            state.logical_height as f64 * 0.5,
+        ];
+        state.pending_resize = false;
+        state.needs_redraw = true;
 
     while !state.should_quit {
         event_queue
@@ -971,5 +1015,6 @@ pub fn run(image: CapturedImage, opts: WaylandOptions, instance: Option<SingleIn
         }
     }
 
-    Ok(())
+        Ok(())
+    }
 }
