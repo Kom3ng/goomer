@@ -32,9 +32,9 @@ impl Flashlight {
         self.enabled = !self.enabled;
     }
 
-    /// Applies a scroll impulse to adjust the spotlight radius smoothly.
-    pub fn adjust_radius(&mut self, amount: f32) {
-        self.delta_radius += amount * 180.0;
+    /// Applies an exponential scroll impulse to adjust the spotlight radius smoothly.
+    pub fn adjust_radius(&mut self, amount: f32, config: &Config) {
+        self.delta_radius += amount * config.scroll_speed * 1.4;
     }
 
     /// Resets radius to the configured default while keeping current toggle/fade cleanly aligned.
@@ -66,15 +66,15 @@ impl Flashlight {
             self.shadow = target_shadow;
         }
 
-        if self.delta_radius.abs() > 0.5 {
-            let next_radius = self.radius + self.delta_radius * dt;
+        if self.delta_radius.abs() > 1e-4 {
+            let next_radius = self.radius * (self.delta_radius * dt).exp();
             let clamped = next_radius.clamp(Self::MIN_RADIUS, Self::MAX_RADIUS);
             self.radius = clamped;
             if (clamped - next_radius).abs() > 1e-3 {
                 self.delta_radius = 0.0;
             } else {
-                self.delta_radius *= (-10.0 * dt).exp();
-                if self.delta_radius.abs() <= 0.5 {
+                self.delta_radius *= (-8.0 * dt).exp();
+                if self.delta_radius.abs() <= 1e-4 {
                     self.delta_radius = 0.0;
                 }
             }
@@ -88,7 +88,7 @@ impl Flashlight {
         } else {
             0.0
         };
-        (target - self.shadow).abs() >= 1e-3 || self.delta_radius.abs() > 0.5
+        (target - self.shadow).abs() >= 1e-3 || self.delta_radius.abs() > 1e-4
     }
 }
 
@@ -124,7 +124,17 @@ mod tests {
         let cfg = Config::default();
         let mut fl = Flashlight::from_config(&cfg);
 
-        fl.adjust_radius(100.0);
+        // Single notch scales radius meaningfully (~1.30x)
+        fl.adjust_radius(1.0, &cfg);
+        assert!(fl.is_animating(&cfg));
+        for _ in 0..120 {
+            fl.update(0.016, &cfg);
+        }
+        assert!(fl.radius > cfg.flashlight_radius * 1.24);
+        assert!(fl.radius < cfg.flashlight_radius * 1.36);
+        assert!(!fl.is_animating(&cfg));
+
+        fl.adjust_radius(50.0, &cfg);
         assert!(fl.is_animating(&cfg));
         for _ in 0..120 {
             fl.update(0.016, &cfg);
@@ -132,7 +142,7 @@ mod tests {
         assert_eq!(fl.radius, 2000.0);
         assert!(!fl.is_animating(&cfg));
 
-        fl.adjust_radius(-200.0);
+        fl.adjust_radius(-50.0, &cfg);
         for _ in 0..120 {
             fl.update(0.016, &cfg);
         }

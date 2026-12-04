@@ -600,7 +600,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
             wl_pointer::Event::Frame if state.axis_accum.abs() > 0.0 => {
                 let steps = -(state.axis_accum / 15.0) as f32;
                 if state.ctrl_held() {
-                    state.flashlight.adjust_radius(steps);
+                    state.flashlight.adjust_radius(steps, &state.config);
                 } else {
                     let pivot = state.mouse_physical();
                     state.camera.zoom_impulse(steps, pivot, &state.config);
@@ -687,11 +687,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                         state.needs_redraw = true;
                     }
                     KEY_EQUAL | KEY_KPPLUS => {
-                        state.camera.zoom_impulse(1.0, pivot, &state.config);
+                        if state.ctrl_held() {
+                            state.flashlight.adjust_radius(1.0, &state.config);
+                        } else {
+                            state.camera.zoom_impulse(1.0, pivot, &state.config);
+                        }
                         state.needs_redraw = true;
                     }
                     KEY_MINUS | KEY_KPMINUS => {
-                        state.camera.zoom_impulse(-1.0, pivot, &state.config);
+                        if state.ctrl_held() {
+                            state.flashlight.adjust_radius(-1.0, &state.config);
+                        } else {
+                            state.camera.zoom_impulse(-1.0, pivot, &state.config);
+                        }
                         state.needs_redraw = true;
                     }
                     KEY_UP => {
