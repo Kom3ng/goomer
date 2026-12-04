@@ -2,6 +2,7 @@ use crate::camera::Camera;
 use crate::capture::CapturedImage;
 use crate::config::Config;
 use crate::flashlight::Flashlight;
+use crate::instance::SingleInstance;
 use crate::renderer::Renderer;
 use anyhow::{Context, Result, anyhow};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -745,7 +746,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for AppState {
 }
 
 /// Runs the native Wayland window, EGL/OpenGL renderer, and input/animation loop.
-pub fn run(image: CapturedImage, opts: WaylandOptions) -> Result<()> {
+pub fn run(image: CapturedImage, opts: WaylandOptions, instance: Option<SingleInstance>) -> Result<()> {
     let conn = Connection::connect_to_env()
         .context("failed to connect to Wayland display (is WAYLAND_DISPLAY set?)")?;
     let mut event_queue = conn.new_event_queue::<AppState>();
@@ -903,7 +904,9 @@ pub fn run(image: CapturedImage, opts: WaylandOptions) -> Result<()> {
 
         conn.flush().context("Wayland connection flush failed")?;
 
-        if state.should_quit {
+        if state.should_quit
+            || instance.as_ref().is_some_and(|i| i.poll_quit_requested())
+        {
             break;
         }
 
@@ -911,8 +914,14 @@ pub fn run(image: CapturedImage, opts: WaylandOptions) -> Result<()> {
             continue;
         };
 
-        let fd = read_guard.connection_fd();
-        let mut poll_fds = [PollFd::new(&fd, PollFlags::IN)];
+        let wl_fd = read_guard.connection_fd();
+        let ipc_fd = instance.as_ref().map(|i| i.as_fd());
+        let mut poll_fds = Vec::with_capacity(2);
+        poll_fds.push(PollFd::new(&wl_fd, PollFlags::IN));
+        if let Some(ref fd) = ipc_fd {
+            poll_fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+
         let timeout = if state.waiting_frame || animating {
             Some(Timespec {
                 tv_sec: 0,
@@ -924,16 +933,25 @@ pub fn run(image: CapturedImage, opts: WaylandOptions) -> Result<()> {
 
         match poll(&mut poll_fds, timeout.as_ref()) {
             Ok(n) if n > 0 => {
-                let revents = poll_fds[0].revents();
-                if revents.contains(PollFlags::IN) {
+                let wl_revents = poll_fds[0].revents();
+                let ipc_ready = poll_fds
+                    .get(1)
+                    .is_some_and(|p| p.revents().contains(PollFlags::IN));
+
+                if wl_revents.contains(PollFlags::IN) {
                     read_guard
                         .read()
                         .context("Wayland socket read failed")?;
-                } else if revents.intersects(PollFlags::ERR | PollFlags::HUP) {
-                    drop(read_guard);
-                    break;
                 } else {
                     drop(read_guard);
+                    if wl_revents.intersects(PollFlags::ERR | PollFlags::HUP) {
+                        break;
+                    }
+                }
+
+                if ipc_ready && instance.as_ref().is_some_and(|i| i.poll_quit_requested()) {
+                    state.should_quit = true;
+                    break;
                 }
             }
             Ok(_) => {

@@ -3,6 +3,7 @@ mod capture;
 mod cli;
 mod config;
 mod flashlight;
+mod instance;
 mod renderer;
 mod shaders;
 mod wayland;
@@ -12,6 +13,7 @@ use capture::{CaptureError, CaptureOptions, capture_screen};
 use clap::Parser;
 use cli::Cli;
 use config::Config;
+use instance::{AcquireResult, SingleInstance};
 use std::process::ExitCode;
 use wayland::WaylandOptions;
 
@@ -22,6 +24,20 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         println!("Generated default config at {}", path.display());
         return Ok(ExitCode::SUCCESS);
     }
+
+    let instance = if cli.allow_multiple {
+        None
+    } else {
+        match SingleInstance::acquire()? {
+            AcquireResult::Primary(inst) => Some(inst),
+            AcquireResult::SignaledExisting => {
+                if cli.verbose {
+                    eprintln!("Signaled existing goomer instance to exit.");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+    };
 
     let (cfg, cfg_path) = Config::load_or_default(cli.config.as_deref())?;
     if cli.verbose {
@@ -53,6 +69,13 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         Err(err) => return Err(err.into()),
     };
 
+    if instance.as_ref().is_some_and(|i| i.poll_quit_requested()) {
+        if cli.verbose {
+            eprintln!("Toggle-quit requested during capture; exiting.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if cli.verbose {
         eprintln!("Captured image: {}x{}", image.width, image.height);
     }
@@ -67,6 +90,7 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
             windowed: cli.windowed,
             verbose: cli.verbose,
         },
+        instance,
     )?;
 
     Ok(ExitCode::SUCCESS)
