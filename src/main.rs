@@ -28,9 +28,14 @@ fn run_app(cli: Cli) -> Result<ExitCode> {
         eprintln!("Loaded config from {}", cfg_path.display());
     }
 
+    let capture_flash = cli.effective_capture_flash(&cfg);
+    let window_animation = cli.effective_window_animation(&cfg);
+
     let capture_opts = CaptureOptions {
         backend: cli.backend,
         interactive: cli.interactive,
+        capture_flash,
+        window_animation,
         delay_ms: cli.delay,
         image_path: cli.image,
         keep_screenshot: cli.keep_screenshot,

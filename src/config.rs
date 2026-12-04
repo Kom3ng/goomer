@@ -14,6 +14,8 @@ pub struct Config {
     pub flashlight_shadow: f32,
     pub flashlight_softness: f32,
     pub pixelated_zoom: bool,
+    pub capture_flash: bool,
+    pub window_animation: bool,
 }
 
 impl Default for Config {
@@ -28,6 +30,8 @@ impl Default for Config {
             flashlight_shadow: 0.8,
             flashlight_softness: 0.15,
             pixelated_zoom: true,
+            capture_flash: false,
+            window_animation: false,
         }
     }
 }
@@ -62,7 +66,11 @@ impl Config {
              flashlight_softness = {flashlight_softness}\n\
              \n\
              # Use nearest-neighbor pixel filtering when zoomed in (>= 2x)\n\
-             pixelated_zoom = {pixelated_zoom}\n",
+             pixelated_zoom = {pixelated_zoom}\n\
+             \n\
+             # GNOME visual feedback options (requires goomer@goomer extension v2+ for full effect)\n\
+             capture_flash = {capture_flash}\n\
+             window_animation = {window_animation}\n",
             min_scale = d.min_scale,
             max_scale = d.max_scale,
             scroll_speed = d.scroll_speed,
@@ -72,6 +80,8 @@ impl Config {
             flashlight_shadow = d.flashlight_shadow,
             flashlight_softness = d.flashlight_softness,
             pixelated_zoom = d.pixelated_zoom,
+            capture_flash = d.capture_flash,
+            window_animation = d.window_animation,
         )
     }
 
@@ -109,6 +119,8 @@ impl Config {
                 "flashlight_shadow" => cfg.flashlight_shadow = parse_f32(line_no, key, val)?,
                 "flashlight_softness" => cfg.flashlight_softness = parse_f32(line_no, key, val)?,
                 "pixelated_zoom" => cfg.pixelated_zoom = parse_bool(line_no, key, val)?,
+                "capture_flash" => cfg.capture_flash = parse_bool(line_no, key, val)?,
+                "window_animation" => cfg.window_animation = parse_bool(line_no, key, val)?,
                 _ => bail!("config line {line_no}: unknown configuration key `{key}`"),
             }
         }
@@ -224,6 +236,8 @@ mod tests {
             flashlight_shadow = 0.9
             flashlight_softness = 0.25
             pixelated_zoom = off
+            capture_flash = true
+            window_animation = yes
         "#;
         let cfg = Config::parse_str(input).expect("valid config");
         assert_eq!(cfg.min_scale, 0.25);
@@ -235,6 +249,8 @@ mod tests {
         assert_eq!(cfg.flashlight_shadow, 0.9);
         assert_eq!(cfg.flashlight_softness, 0.25);
         assert!(!cfg.pixelated_zoom);
+        assert!(cfg.capture_flash);
+        assert!(cfg.window_animation);
     }
 
     #[test]

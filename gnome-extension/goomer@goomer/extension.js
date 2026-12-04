@@ -4,14 +4,20 @@ import Shell from 'gi://Shell';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {Flashspot} from 'resource:///org/gnome/shell/ui/screenshot.js';
 
 const HELPER_DBUS_IFACE = `
 <node>
   <interface name="io.github.goomer.Helper">
     <method name="CaptureScreen">
       <arg type="b" direction="in" name="include_cursor"/>
+      <arg type="b" direction="in" name="flash"/>
+      <arg type="b" direction="in" name="window_animation"/>
       <arg type="b" direction="out" name="success"/>
       <arg type="s" direction="out" name="path"/>
+    </method>
+    <method name="SetWindowAnimation">
+      <arg type="b" direction="in" name="enabled"/>
     </method>
     <method name="Ping">
       <arg type="s" direction="out" name="version"/>
@@ -39,13 +45,15 @@ function isGoomerActor(actor) {
 export default class GoomerHelperExtension extends Extension {
     enable() {
         this._seq = 0;
+        this._skipWindowAnimation = true;
         this._dbus = Gio.DBusExportedObject.wrapJSObject(HELPER_DBUS_IFACE, this);
         this._dbus.export(Gio.DBus.session, HELPER_OBJECT_PATH);
 
         this._origShouldAnimateActor = Main.wm._shouldAnimateActor;
         const orig = this._origShouldAnimateActor;
+        const ext = this;
         Main.wm._shouldAnimateActor = function (actor, types) {
-            if (isGoomerActor(actor))
+            if (ext._skipWindowAnimation && isGoomerActor(actor))
                 return false;
             return orig.call(this, actor, types);
         };
@@ -64,11 +72,17 @@ export default class GoomerHelperExtension extends Extension {
     }
 
     Ping() {
-        return '1';
+        return '2';
+    }
+
+    SetWindowAnimation(enabled) {
+        this._skipWindowAnimation = !Boolean(enabled);
     }
 
     async CaptureScreenAsync(params, invocation) {
-        const [includeCursor] = params;
+        const [includeCursor, flash, windowAnimation] = params;
+        this._skipWindowAnimation = !Boolean(windowAnimation);
+
         const runtimeDir = GLib.get_user_runtime_dir() || GLib.get_tmp_dir();
         const filename = GLib.build_filenamev([
             runtimeDir,
@@ -81,7 +95,27 @@ export default class GoomerHelperExtension extends Extension {
         try {
             stream = file.replace(null, false, Gio.FileCreateFlags.PRIVATE, null);
             const shooter = new Shell.Screenshot();
-            await shooter.screenshot(Boolean(includeCursor), stream);
+            if (flash) {
+                shooter.connect('screenshot_taken', (_s, area) => {
+                    const flashspot = new Flashspot(area);
+                    flashspot.fire();
+                });
+            }
+
+            const monitors = Main.layoutManager.monitors;
+            const current = Main.layoutManager.currentMonitor;
+            if (monitors && monitors.length > 1 && current) {
+                await shooter.screenshot_area(
+                    current.x,
+                    current.y,
+                    current.width,
+                    current.height,
+                    stream
+                );
+            } else {
+                await shooter.screenshot(Boolean(includeCursor), stream);
+            }
+
             stream.close(null);
             stream = null;
             invocation.return_value(new GLib.Variant('(bs)', [true, filename]));

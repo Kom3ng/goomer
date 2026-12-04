@@ -1,3 +1,4 @@
+use crate::config::Config;
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
@@ -60,6 +61,26 @@ pub struct Cli {
     #[arg(long = "windowed")]
     pub windowed: bool,
 
+    /// Enable the GNOME screenshot flash effect when capturing.
+    #[arg(long = "flash", conflicts_with = "no_flash")]
+    pub flash: bool,
+
+    /// Disable the GNOME screenshot flash effect when capturing.
+    #[arg(long = "no-flash", conflicts_with = "flash")]
+    pub no_flash: bool,
+
+    /// Enable GNOME window open/fullscreen/close animations for goomer.
+    #[arg(long = "window-animation", conflicts_with = "no_window_animation")]
+    pub window_animation: bool,
+
+    /// Disable GNOME window open/fullscreen/close animations for goomer.
+    #[arg(long = "no-window-animation", conflicts_with = "window_animation")]
+    pub no_window_animation: bool,
+
+    /// Allow launching multiple goomer instances instead of toggling the existing one off.
+    #[arg(long = "allow-multiple")]
+    pub allow_multiple: bool,
+
     /// Do not delete temporary screenshot files created by the portal/GNOME backend.
     #[arg(long = "keep-screenshot")]
     pub keep_screenshot: bool,
@@ -67,4 +88,28 @@ pub struct Cli {
     /// Print verbose diagnostic logs to stderr.
     #[arg(short = 'v', long = "verbose")]
     pub verbose: bool,
+}
+
+impl Cli {
+    /// Returns the effective capture flash setting (CLI overrides config).
+    pub fn effective_capture_flash(&self, cfg: &Config) -> bool {
+        if self.flash {
+            true
+        } else if self.no_flash {
+            false
+        } else {
+            cfg.capture_flash
+        }
+    }
+
+    /// Returns the effective window animation setting (CLI overrides config).
+    pub fn effective_window_animation(&self, cfg: &Config) -> bool {
+        if self.window_animation {
+            true
+        } else if self.no_window_animation {
+            false
+        } else {
+            cfg.window_animation
+        }
+    }
 }

@@ -29,6 +29,8 @@ pub struct CapturedImage {
 pub struct CaptureOptions {
     pub backend: BackendChoice,
     pub interactive: bool,
+    pub capture_flash: bool,
+    pub window_animation: bool,
     pub delay_ms: u64,
     pub image_path: Option<PathBuf>,
     pub keep_screenshot: bool,
@@ -79,9 +81,20 @@ pub fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
 
 /// Loads an image file from disk and converts it to tightly packed RGBA8 pixels.
 pub fn load_image_file(path: &Path) -> Result<CapturedImage> {
-    let img = image::open(path)
-        .with_context(|| format!("failed to open image file `{}`", path.display()))?;
-    let rgba = img.to_rgba8();
+    let bytes = fs::read(path)
+        .with_context(|| format!("failed to read image file `{}`", path.display()))?;
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    let img = if is_png {
+        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+    } else {
+        image::load_from_memory(&bytes)
+    }
+    .with_context(|| format!("failed to decode image file `{}`", path.display()))?;
+
+    let rgba = img.into_rgba8();
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
         return Err(anyhow!("image `{}` has zero dimensions", path.display()));
@@ -102,6 +115,18 @@ fn is_unavailable_dbus_error_name(name: &str) -> bool {
             | "org.freedesktop.DBus.Error.UnknownInterface"
             | "org.freedesktop.DBus.Error.UnknownMethod"
     )
+}
+
+fn is_dbus_invalid_args(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            name.as_str() == "org.freedesktop.DBus.Error.InvalidArgs"
+        }
+        zbus::Error::FDO(fdo_err) => {
+            matches!(fdo_err.as_ref(), zbus::fdo::Error::InvalidArgs(_))
+        }
+        _ => false,
+    }
 }
 
 fn is_dbus_service_missing(err: &zbus::Error) -> bool {
@@ -283,6 +308,7 @@ pub fn capture_portal(
 
 /// Captures the screen via `org.gnome.Shell.Screenshot` (legacy / privileged GNOME Shell D-Bus API).
 pub fn capture_gnome_shell(
+    capture_flash: bool,
     keep_screenshot: bool,
     verbose: bool,
 ) -> std::result::Result<CapturedImage, CaptureError> {
@@ -300,7 +326,7 @@ pub fn capture_gnome_shell(
         "/org/gnome/Shell/Screenshot",
         Some("org.gnome.Shell.Screenshot"),
         "Screenshot",
-        &(false, false, temp_str),
+        &(false, capture_flash, temp_str),
     ) {
         Ok(r) => r,
         Err(e) if is_dbus_service_missing(&e) => {
@@ -333,8 +359,28 @@ pub fn capture_gnome_shell(
     Ok(load_and_cleanup_file(&used_path, keep_screenshot, verbose)?)
 }
 
-/// Captures the screen via the companion `goomer@goomer` GNOME Shell extension (flash-free).
+/// Best-effort sync of window animation preference to the `goomer@goomer` GNOME extension.
+pub fn notify_extension_window_animation(enabled: bool, verbose: bool) {
+    let Ok(conn) = Connection::session() else {
+        return;
+    };
+    if let Err(err) = conn.call_method(
+        Some("org.gnome.Shell"),
+        "/io/github/goomer/Helper",
+        Some("io.github.goomer.Helper"),
+        "SetWindowAnimation",
+        &(enabled,),
+    ) && verbose
+        && !is_dbus_service_missing(&err)
+    {
+        eprintln!("Warning: failed to update extension window animation flag: {err}");
+    }
+}
+
+/// Captures the screen via the companion `goomer@goomer` GNOME Shell extension.
 pub fn capture_gnome_extension(
+    capture_flash: bool,
+    window_animation: bool,
     keep_screenshot: bool,
     verbose: bool,
 ) -> std::result::Result<CapturedImage, CaptureError> {
@@ -346,9 +392,33 @@ pub fn capture_gnome_extension(
         "/io/github/goomer/Helper",
         Some("io.github.goomer.Helper"),
         "CaptureScreen",
-        &(false,),
+        &(false, capture_flash, window_animation),
     ) {
         Ok(r) => r,
+        Err(e) if is_dbus_invalid_args(&e) => {
+            eprintln!(
+                "Warning: installed goomer@goomer extension is an older version; \
+                 re-run `./scripts/install-gnome-extension.sh` to enable flash/animation toggles."
+            );
+            conn.call_method(
+                Some("org.gnome.Shell"),
+                "/io/github/goomer/Helper",
+                Some("io.github.goomer.Helper"),
+                "CaptureScreen",
+                &(false,),
+            )
+            .map_err(|fallback_err| {
+                if is_dbus_service_missing(&fallback_err) {
+                    CaptureError::BackendUnavailable(format!(
+                        "goomer@goomer GNOME extension is not active: {fallback_err}"
+                    ))
+                } else {
+                    CaptureError::Other(anyhow!(
+                        "io.github.goomer.Helper.CaptureScreen failed: {fallback_err}"
+                    ))
+                }
+            })?
+        }
         Err(e) if is_dbus_service_missing(&e) => {
             return Err(CaptureError::BackendUnavailable(format!(
                 "goomer@goomer GNOME extension is not active: {e}"
@@ -429,16 +499,23 @@ pub fn capture_screen(opts: &CaptureOptions) -> std::result::Result<CapturedImag
         if opts.verbose {
             eprintln!("Loading image from {}", path.display());
         }
+        notify_extension_window_animation(opts.window_animation, opts.verbose);
         return Ok(load_image_file(path)?);
     }
 
     match opts.backend {
         BackendChoice::Auto => {
             if opts.interactive {
+                notify_extension_window_animation(opts.window_animation, opts.verbose);
                 return capture_portal(true, opts.keep_screenshot, opts.verbose);
             }
 
-            match capture_gnome_extension(opts.keep_screenshot, opts.verbose) {
+            match capture_gnome_extension(
+                opts.capture_flash,
+                opts.window_animation,
+                opts.keep_screenshot,
+                opts.verbose,
+            ) {
                 Ok(img) => Ok(img),
                 Err(CaptureError::BackendUnavailable(ext_err)) => {
                     if opts.verbose {
@@ -464,12 +541,24 @@ pub fn capture_screen(opts: &CaptureOptions) -> std::result::Result<CapturedImag
                 Err(err) => Err(err),
             }
         }
-        BackendChoice::GnomeExtension => {
-            capture_gnome_extension(opts.keep_screenshot, opts.verbose)
+        BackendChoice::GnomeExtension => capture_gnome_extension(
+            opts.capture_flash,
+            opts.window_animation,
+            opts.keep_screenshot,
+            opts.verbose,
+        ),
+        BackendChoice::Portal => {
+            notify_extension_window_animation(opts.window_animation, opts.verbose);
+            capture_portal(opts.interactive, opts.keep_screenshot, opts.verbose)
         }
-        BackendChoice::Portal => capture_portal(opts.interactive, opts.keep_screenshot, opts.verbose),
-        BackendChoice::GnomeShell => capture_gnome_shell(opts.keep_screenshot, opts.verbose),
-        BackendChoice::Grim => capture_grim(),
+        BackendChoice::GnomeShell => {
+            notify_extension_window_animation(opts.window_animation, opts.verbose);
+            capture_gnome_shell(opts.capture_flash, opts.keep_screenshot, opts.verbose)
+        }
+        BackendChoice::Grim => {
+            notify_extension_window_animation(opts.window_animation, opts.verbose);
+            capture_grim()
+        }
     }
 }
 
