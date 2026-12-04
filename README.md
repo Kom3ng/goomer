@@ -64,7 +64,7 @@ goomer [OPTIONS]
 - `-c, --config <PATH>`：指定配置文件路径（默认 `~/.config/goomer/config`）
 - `--new-config`：生成默认配置文件并退出
 - `-i, --interactive`：通过 Portal 打开 GNOME 交互式截图选择器
-- `--backend <auto|portal|gnome-shell|grim>`：指定截图后端（默认 `auto`）
+- `--backend <auto|gnome-extension|portal|gnome-shell|grim>`：指定截图后端（默认 `auto`，优先尝试 `gnome-extension`，不可用时自动回退到 `portal` / `grim`）
 - `--image <PATH>`：直接加载本地图片文件（PNG/JPEG/BMP/PPM）而不截屏
 - `--shader <PATH>`：加载自定义 GLSL 片段着色器（示例见 [examples/grayscale.frag](examples/grayscale.frag)）
 - `--delay <MS>`：截图前延迟毫秒数（例如打开菜单后再截取）
@@ -93,6 +93,32 @@ flashlight_radius = 200.0
 flashlight_shadow = 0.8
 flashlight_softness = 0.15
 pixelated_zoom = true
+```
+
+## 消除截图闪屏与全屏动画（GNOME 配套扩展）
+
+GNOME Wayland 默认在 XDG Portal 截屏时会强制闪烁白屏，并在新全屏窗口打开/关闭时播放桌面过渡动画。仓库内置了一个极简配套 GNOME Shell 扩展（[gnome-extension/goomer@goomer](gnome-extension/goomer@goomer)），用于：
+
+1. **零闪屏静默截屏**：通过 `Shell.Screenshot` 直接抓屏而不触发闪屏与快门音；
+2. **零动画瞬间全屏**：仅对 `goomer` 窗口跳过入场、尺寸变化与关闭动画，不影响其他应用。
+
+### 安装与启用
+
+```bash
+./scripts/install-gnome-extension.sh
+```
+
+> **提示**：Wayland 下的 GNOME Shell 无法热加载新安装目录中的扩展。如果脚本提示尚未扫描到扩展，请**注销当前桌面会话并重新登录一次**，然后执行：
+> ```bash
+> gnome-extensions enable goomer@goomer
+> ```
+
+启用后直接运行 `goomer`（默认 `--backend auto`）即可自动走扩展后端；若扩展未安装或未启用，会自动回退到 XDG Desktop Portal。
+
+如需卸载扩展：
+
+```bash
+./scripts/install-gnome-extension.sh --uninstall
 ```
 
 ## GNOME Wayland 使用提示
