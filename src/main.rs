@@ -1,4 +1,5 @@
 mod camera;
+mod capture;
 mod cli;
 mod config;
 mod flashlight;
