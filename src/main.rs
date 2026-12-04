@@ -3,6 +3,8 @@ mod capture;
 mod cli;
 mod config;
 mod flashlight;
+mod renderer;
+mod shaders;
 
 use anyhow::Result;
 use clap::Parser;
