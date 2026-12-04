@@ -4,8 +4,10 @@ use std::path::PathBuf;
 /// Capture backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BackendChoice {
-    /// Automatically choose XDG Desktop Portal (recommended for GNOME), falling back to grim if portal is unavailable.
+    /// Automatically choose: gnome-extension (if enabled) -> portal -> grim.
     Auto,
+    /// Use the companion `goomer@goomer` GNOME Shell extension via D-Bus (flash-free).
+    GnomeExtension,
     /// Use org.freedesktop.portal.Screenshot via D-Bus.
     Portal,
     /// Use org.gnome.Shell.Screenshot via D-Bus.

@@ -93,19 +93,48 @@ pub fn load_image_file(path: &Path) -> Result<CapturedImage> {
     })
 }
 
+fn is_unavailable_dbus_error_name(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.UnknownMethod"
+    )
+}
+
 fn is_dbus_service_missing(err: &zbus::Error) -> bool {
     match err {
-        zbus::Error::MethodError(name, _, _) => {
-            let s = name.as_str();
-            s == "org.freedesktop.DBus.Error.ServiceUnknown"
-                || s == "org.freedesktop.DBus.Error.NameHasNoOwner"
-        }
+        zbus::Error::MethodError(name, _, _) => is_unavailable_dbus_error_name(name.as_str()),
         zbus::Error::FDO(fdo_err) => matches!(
             fdo_err.as_ref(),
-            zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::UnknownObject(_)
+                | zbus::fdo::Error::UnknownInterface(_)
+                | zbus::fdo::Error::UnknownMethod(_)
         ),
         _ => false,
     }
+}
+
+fn load_and_cleanup_file(
+    path: &Path,
+    keep_screenshot: bool,
+    verbose: bool,
+) -> Result<CapturedImage> {
+    let image = load_image_file(path)?;
+    if !keep_screenshot
+        && let Err(e) = fs::remove_file(path)
+        && verbose
+    {
+        eprintln!(
+            "Warning: failed to remove temporary screenshot `{}`: {e}",
+            path.display()
+        );
+    }
+    Ok(image)
 }
 
 fn read_portal_u32_prop(conn: &Connection, prop: &str) -> Option<u32> {
@@ -243,17 +272,7 @@ pub fn capture_portal(
             if verbose {
                 eprintln!("Portal saved screenshot to {}", path.display());
             }
-            let image = load_image_file(&path)?;
-            if !keep_screenshot
-                && let Err(e) = fs::remove_file(&path)
-                && verbose
-            {
-                eprintln!(
-                    "Warning: failed to remove temporary screenshot `{}`: {e}",
-                    path.display()
-                );
-            }
-            Ok(image)
+            Ok(load_and_cleanup_file(&path, keep_screenshot, verbose)?)
         }
         1 => Err(CaptureError::Cancelled),
         _ => Err(CaptureError::PortalPermissionDenied(
@@ -311,17 +330,53 @@ pub fn capture_gnome_shell(
     if verbose {
         eprintln!("GNOME Shell saved screenshot to {}", used_path.display());
     }
-    let image = load_image_file(&used_path)?;
-    if !keep_screenshot
-        && let Err(e) = fs::remove_file(&used_path)
-        && verbose
-    {
-        eprintln!(
-            "Warning: failed to remove temporary screenshot `{}`: {e}",
-            used_path.display()
-        );
+    Ok(load_and_cleanup_file(&used_path, keep_screenshot, verbose)?)
+}
+
+/// Captures the screen via the companion `goomer@goomer` GNOME Shell extension (flash-free).
+pub fn capture_gnome_extension(
+    keep_screenshot: bool,
+    verbose: bool,
+) -> std::result::Result<CapturedImage, CaptureError> {
+    let conn = Connection::session()
+        .map_err(|e| CaptureError::BackendUnavailable(format!("failed to connect to session D-Bus: {e}")))?;
+
+    let reply = match conn.call_method(
+        Some("org.gnome.Shell"),
+        "/io/github/goomer/Helper",
+        Some("io.github.goomer.Helper"),
+        "CaptureScreen",
+        &(false,),
+    ) {
+        Ok(r) => r,
+        Err(e) if is_dbus_service_missing(&e) => {
+            return Err(CaptureError::BackendUnavailable(format!(
+                "goomer@goomer GNOME extension is not active: {e}"
+            )));
+        }
+        Err(e) => {
+            return Err(CaptureError::Other(anyhow!(
+                "io.github.goomer.Helper.CaptureScreen failed: {e}"
+            )));
+        }
+    };
+
+    let (success, filename): (bool, String) = reply
+        .body()
+        .deserialize()
+        .context("unexpected reply from io.github.goomer.Helper.CaptureScreen")?;
+
+    if !success || filename.is_empty() {
+        return Err(CaptureError::Other(anyhow!(
+            "goomer@goomer extension returned success=false"
+        )));
     }
-    Ok(image)
+
+    let path = PathBuf::from(filename);
+    if verbose {
+        eprintln!("goomer@goomer extension saved screenshot to {}", path.display());
+    }
+    Ok(load_and_cleanup_file(&path, keep_screenshot, verbose)?)
 }
 
 /// Captures the screen via `grim` (for wlroots compositors such as Sway or Hyprland).
@@ -379,20 +434,38 @@ pub fn capture_screen(opts: &CaptureOptions) -> std::result::Result<CapturedImag
 
     match opts.backend {
         BackendChoice::Auto => {
-            match capture_portal(opts.interactive, opts.keep_screenshot, opts.verbose) {
+            if opts.interactive {
+                return capture_portal(true, opts.keep_screenshot, opts.verbose);
+            }
+
+            match capture_gnome_extension(opts.keep_screenshot, opts.verbose) {
                 Ok(img) => Ok(img),
-                Err(CaptureError::BackendUnavailable(portal_err)) => {
+                Err(CaptureError::BackendUnavailable(ext_err)) => {
                     if opts.verbose {
-                        eprintln!("Portal unavailable ({portal_err}); falling back to grim...");
+                        eprintln!("Extension unavailable ({ext_err}); trying XDG portal...");
                     }
-                    capture_grim().map_err(|grim_err| {
-                        CaptureError::BackendUnavailable(format!(
-                            "no screenshot backend available: portal ({portal_err}); grim ({grim_err})"
-                        ))
-                    })
+                    match capture_portal(false, opts.keep_screenshot, opts.verbose) {
+                        Ok(img) => Ok(img),
+                        Err(CaptureError::BackendUnavailable(portal_err)) => {
+                            if opts.verbose {
+                                eprintln!(
+                                    "Portal unavailable ({portal_err}); falling back to grim..."
+                                );
+                            }
+                            capture_grim().map_err(|grim_err| {
+                                CaptureError::BackendUnavailable(format!(
+                                    "no screenshot backend available: extension ({ext_err}); portal ({portal_err}); grim ({grim_err})"
+                                ))
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 Err(err) => Err(err),
             }
+        }
+        BackendChoice::GnomeExtension => {
+            capture_gnome_extension(opts.keep_screenshot, opts.verbose)
         }
         BackendChoice::Portal => capture_portal(opts.interactive, opts.keep_screenshot, opts.verbose),
         BackendChoice::GnomeShell => capture_gnome_shell(opts.keep_screenshot, opts.verbose),
@@ -448,5 +521,21 @@ mod tests {
         assert!(msg.contains("--interactive"));
         assert!(msg.contains("org.freedesktop.impl.portal.PermissionStore"));
         assert!(msg.contains("DeletePermission"));
+    }
+
+    #[test]
+    fn classifies_unavailable_dbus_error_names() {
+        for err in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+        ] {
+            assert!(is_unavailable_dbus_error_name(err), "expected unavailable: {err}");
+        }
+        assert!(!is_unavailable_dbus_error_name(
+            "org.freedesktop.DBus.Error.AccessDenied"
+        ));
     }
 }
