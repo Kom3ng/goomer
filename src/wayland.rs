@@ -597,18 +597,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
             } => {
                 state.axis_accum += value;
             }
-            wl_pointer::Event::Frame => {
-                if state.axis_accum.abs() > 0.0 {
-                    let steps = -(state.axis_accum / 15.0) as f32;
-                    if state.ctrl_held() {
-                        state.flashlight.adjust_radius(steps);
-                    } else {
-                        let pivot = state.mouse_physical();
-                        state.camera.zoom_impulse(steps, pivot, &state.config);
-                    }
-                    state.axis_accum = 0.0;
-                    state.needs_redraw = true;
+            wl_pointer::Event::Frame if state.axis_accum.abs() > 0.0 => {
+                let steps = -(state.axis_accum / 15.0) as f32;
+                if state.ctrl_held() {
+                    state.flashlight.adjust_radius(steps);
+                } else {
+                    let pivot = state.mouse_physical();
+                    state.camera.zoom_impulse(steps, pivot, &state.config);
                 }
+                state.axis_accum = 0.0;
+                state.needs_redraw = true;
             }
             _ => {}
         }
