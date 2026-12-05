@@ -872,7 +872,6 @@ impl WaylandSession {
             init_w,
             init_h,
             &image,
-            opts.custom_shader.as_deref(),
         )?;
 
         // Center the cursor reference before pointer motion arrives.

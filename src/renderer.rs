@@ -84,13 +84,7 @@ impl UniformLocations {
     }
 }
 
-struct PrecompiledPipeline {
-    vao: GLuint,
-    program: GLuint,
-    uniforms: UniformLocations,
-}
-
-/// Pre-initialized EGL display/context (and optionally precompiled GLSL pipeline) created
+/// Pre-initialized EGL display/context and fragment shader source created
 /// before the Wayland window surface is mapped.
 pub struct EglPreInit {
     egl: egl::Instance<egl::Static>,
@@ -98,12 +92,12 @@ pub struct EglPreInit {
     egl_config: egl::Config,
     egl_context: egl::Context,
     gl_api: GlApi,
-    precompiled: Option<PrecompiledPipeline>,
+    frag_source: String,
     consumed: bool,
 }
 
 impl EglPreInit {
-    /// Initializes EGL and pre-compiles shaders via surfaceless context when supported.
+    /// Initializes EGL display/context and loads the fragment shader source without binding a surfaceless FBO.
     pub fn new(wl_display_ptr: *mut c_void, custom_shader_path: Option<&Path>) -> Result<Self> {
         let egl = egl::Instance::new(egl::Static);
         let egl_display = unsafe { egl.get_display(wl_display_ptr as egl::NativeDisplayType) }
@@ -119,55 +113,17 @@ impl EglPreInit {
             }
         };
 
-        let mut precompiled = None;
-        if egl
-            .make_current(egl_display, None, None, Some(egl_context))
-            .is_ok()
-        {
-            gl::load_with(|name| match egl.get_proc_address(name) {
-                Some(f) => f as *const c_void,
-                None => ptr::null(),
-            });
-
-            let mut vao: GLuint = 0;
-            unsafe {
-                gl::GenVertexArrays(1, &mut vao);
-                gl::BindVertexArray(vao);
-            }
-
-            let frag_src = match custom_shader_path {
-                Some(path) => match load_custom_fragment_shader(path) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        unsafe { gl::DeleteVertexArrays(1, &vao) };
-                        let _ = egl.make_current(egl_display, None, None, None);
-                        let _ = egl.destroy_context(egl_display, egl_context);
-                        let _ = egl.terminate(egl_display);
-                        return Err(err);
-                    }
-                },
-                None => default_fragment_shader_source(gl_api).to_string(),
-            };
-
-            let program = match compile_program(vertex_shader_source(gl_api), &frag_src) {
-                Ok(p) => p,
+        let frag_source = match custom_shader_path {
+            Some(path) => match load_custom_fragment_shader(path) {
+                Ok(s) => s,
                 Err(err) => {
-                    unsafe { gl::DeleteVertexArrays(1, &vao) };
-                    let _ = egl.make_current(egl_display, None, None, None);
                     let _ = egl.destroy_context(egl_display, egl_context);
                     let _ = egl.terminate(egl_display);
                     return Err(err);
                 }
-            };
-
-            let uniforms = unsafe { UniformLocations::query(program) };
-            let _ = egl.make_current(egl_display, None, None, None);
-            precompiled = Some(PrecompiledPipeline {
-                vao,
-                program,
-                uniforms,
-            });
-        }
+            },
+            None => default_fragment_shader_source(gl_api).to_string(),
+        };
 
         Ok(Self {
             egl,
@@ -175,7 +131,7 @@ impl EglPreInit {
             egl_config,
             egl_context,
             gl_api,
-            precompiled,
+            frag_source,
             consumed: false,
         })
     }
@@ -185,18 +141,6 @@ impl Drop for EglPreInit {
     fn drop(&mut self) {
         if self.consumed {
             return;
-        }
-        if let Some(pre) = self.precompiled.take()
-            && self
-                .egl
-                .make_current(self.egl_display, None, None, Some(self.egl_context))
-                .is_ok()
-        {
-            unsafe {
-                gl::DeleteProgram(pre.program);
-                gl::DeleteVertexArrays(1, &pre.vao);
-            }
-            let _ = self.egl.make_current(self.egl_display, None, None, None);
         }
         let _ = self.egl.destroy_context(self.egl_display, self.egl_context);
         let _ = self.egl.terminate(self.egl_display);
@@ -228,7 +172,6 @@ impl Renderer {
         width: i32,
         height: i32,
         image: &CapturedImage,
-        custom_shader_path: Option<&Path>,
     ) -> Result<Self> {
         let wl_egl_window = WlEglWindow::new(wl_surface_ptr, width, height)?;
         let egl_surface = unsafe {
@@ -257,51 +200,34 @@ impl Renderer {
             eprintln!("Warning: eglSwapInterval(0) failed: {err}");
         }
 
-        let (vao, program, uniforms) = if let Some(compiled) = pre.precompiled.take() {
-            (compiled.vao, compiled.program, compiled.uniforms)
-        } else {
-            gl::load_with(|name| match pre.egl.get_proc_address(name) {
-                Some(f) => f as *const c_void,
-                None => ptr::null(),
-            });
+        gl::load_with(|name| match pre.egl.get_proc_address(name) {
+            Some(f) => f as *const c_void,
+            None => ptr::null(),
+        });
 
-            let mut vao: GLuint = 0;
-            unsafe {
-                gl::GenVertexArrays(1, &mut vao);
-                gl::BindVertexArray(vao);
+        let mut vao: GLuint = 0;
+        unsafe {
+            gl::GenVertexArrays(1, &mut vao);
+            gl::BindVertexArray(vao);
+        }
+
+        let program = match compile_program(vertex_shader_source(pre.gl_api), &pre.frag_source) {
+            Ok(prog) => prog,
+            Err(err) => {
+                unsafe { gl::DeleteVertexArrays(1, &vao) };
+                let _ = pre.egl.make_current(pre.egl_display, None, None, None);
+                let _ = pre.egl.destroy_surface(pre.egl_display, egl_surface);
+                return Err(err);
             }
-
-            let frag_src = match custom_shader_path {
-                Some(path) => match load_custom_fragment_shader(path) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        unsafe { gl::DeleteVertexArrays(1, &vao) };
-                        let _ = pre.egl.make_current(pre.egl_display, None, None, None);
-                        let _ = pre.egl.destroy_surface(pre.egl_display, egl_surface);
-                        return Err(err);
-                    }
-                },
-                None => default_fragment_shader_source(pre.gl_api).to_string(),
-            };
-
-            let program = match compile_program(vertex_shader_source(pre.gl_api), &frag_src) {
-                Ok(prog) => prog,
-                Err(err) => {
-                    unsafe { gl::DeleteVertexArrays(1, &vao) };
-                    let _ = pre.egl.make_current(pre.egl_display, None, None, None);
-                    let _ = pre.egl.destroy_surface(pre.egl_display, egl_surface);
-                    return Err(err);
-                }
-            };
-
-            let uniforms = unsafe { UniformLocations::query(program) };
-            (vao, program, uniforms)
         };
 
+        let uniforms = unsafe { UniformLocations::query(program) };
         let texture = unsafe { upload_rgba_texture(image) };
         let w = width.max(1);
         let h = height.max(1);
         unsafe {
+            gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+            gl::Disable(gl::SCISSOR_TEST);
             gl::Viewport(0, 0, w, h);
         }
 
